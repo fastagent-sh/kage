@@ -1,5 +1,14 @@
 # kage — Agent Guide
 
+## Product matrix boundary
+
+`kage` is the cross-platform thin client surface in a four-part orthogonal product matrix:
+
+- **`kage` (this repository):** Pivoting to a pure thin client (Web, macOS, mobile) speaking `@fastagent-sh/client` `Agent API` to cloud-deployed `fastagent` and `fastagent-cloud` instances (follow long runs with laptop closed, approve parked actions from any device, share access via protected invitations). While existing Week 1 code still carries a local Electron `openAgent` prototype pending the cloud-client architecture rewrite, do not add new local-runtime features, local IDE/`ACP` adapters, second session stores, or third-party credential vaults here.
+- **`fastagent`:** Open-source cloud agent runtime kernel, immutable `fastagent build` artifacts, server-grade `HarnessProvider` plugins, SQLite/PostgreSQL fenced state, and the canonical `Agent API`.
+- **`fastagent-cloud`:** Managed serverless scale-to-zero hosting, visitor invitation/access boundaries, and billing for compiled `fastagent` instances.
+- **`duang`:** External data/SaaS capability catalog and team-scoped encrypted credential vault connected to cloud agents via remote HTTP `/mcp`.
+
 ## Product and authority
 
 A native local-first workbench for FastAgent agents: create one with the contexts it works on and
