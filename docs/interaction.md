@@ -6,7 +6,7 @@ Behavioral, streaming, human-in-the-loop, and failure-handling rules for `kage`.
 
 ## 1. Opening, Streaming & Multi-Device Continuity
 
-- **Instant tail open:** Selecting a contact opens its last viewed conversation (or newest active/parked conversation). `kage` requests `sessions.get(id)` and `sessions.entries(id, { limit: 50 })` concurrently, renders the bottom of the conversation immediately without layout jump, and attaches `sessions.events(id, { after: lastEntryId })`.
+- **Instant tail open:** Selecting a contact opens its last viewed conversation (or newest active/parked conversation). `kage` requests `sessions.get(id)` and `sessions.entries(id, { limit: 50 })` concurrently, renders the bottom of the conversation immediately without layout jump, and attaches `sessions.events(id, { after: lastEntryId ?? "start" })` so empty sessions do not miss entries committed before stream attach. On attach (and on reconnect after a drop or `stream_error`), the initial `state` snapshot hydrates in-flight `session.reply`, `session.activeTools`, and `session.interrupts` before appending live `delta` events.
 - **Live end of a turn:** While `session.status === "running"`, the live tail shows one concise status line derived from `session.reply` and `session.activeTools` (active tool name + latest `tool_progress` line, streaming `delta` text/thinking, or quiet elapsed indicator). Once the `done` or `interrupt_requested` frame arrives, authoritative `Entry` records replace transient stream buffers.
 - **Background & cross-device sync:** Runs initiated from `fastagent invoke --remote`, webhooks, cron schedules, or another `kage` device appear automatically via `sessions.list` / `sessions.events`. Unsent composer drafts stay bound to `(contactId, sessionId)` across navigation.
 
@@ -25,9 +25,9 @@ Behavioral, streaming, human-in-the-loop, and failure-handling rules for `kage`.
 
 ## 3. Model Selection, Effort & Remote Provider Auth
 
-- **Per-session agreement:** The model chip always reflects `session.model ?? info.defaultModel`. Changing the model or `thinkingLevel` calls `sessions.update(sessionId, { model, thinkingLevel })` while idle; during an active turn, the chip is disabled with *"Stop the turn to change model or effort"* so displayed and executing models never diverge.
+- **Per-session agreement:** The model chip always reflects `session.model ?? info.defaultModel`. Changing the model or `thinkingLevel` calls `sessions.update(sessionId, { model, thinkingLevel })` while `session.status === "idle"`; whenever `session.status !== "idle"` (`running`, `awaiting_approval`, or `input_required`), the chip is disabled with *"Finish or stop the current turn to change model or effort"* so displayed and executing models never diverge. On a **Visitor** contact whose host share policy restricts or clamps `model` / `thinkingLevel` overrides, the chip renders as read-only rather than issuing rejected updates.
 - **Empty model list (Owner vs. Visitor):**
-  - On an **Owner** contact with no configured providers, the model picker offers **Connect a provider**, driving `connectAuth` (`auth.startLogin` -> browser `authUrl` / `deviceCode` or masked API-key prompt -> `auth.submitInput`) directly against the cloud instance.
+  - On an **Owner** contact with no configured providers, the model picker offers **Connect a provider**, driving `connectAuth` (`auth.startLogin` -> browser `authUrl.url` / `deviceCode` or masked API-key prompt -> `auth.submitInput`) directly against the cloud instance.
   - On a **Visitor** contact whose host has no usable model, `kage` reports *"This shared agent has no model configured by its owner"* without exposing `/v1/auth/*` controls.
 
 ---
@@ -39,6 +39,7 @@ Every failure preserves the server's `AgentError` (`code`, `message`, `retryable
 | Failure Condition | Primary Surface & Action |
 | --- | --- |
 | `401 unauthorized` / invalid API or share token | Contact strip/page: *"Access key rejected or revoked"* -> **Update key** (Owner) or **Ask owner for a new invite** (Visitor). |
+| `403 forbidden` / visitor or share-policy restriction | Contact strip or inline card: *"This action isn't permitted by the agent's share policy"* -> degrade restricted controls (omit `/v1/auth/*` and instance-wide `/v1/usage`, lock disallowed `forkFrom` / model overrides) without breaking the active session, and offer **Ask owner for access** if needed. |
 | `auth_required` / expired provider OAuth on turn | Inline turn error card -> **Reconnect provider** (opens `connectAuth` flow for that provider on Owner contacts). |
 | `503 unavailable` / instance waking or held | Transient retryable status when `retryable: true`; manual **Retry** button without clearing the user's composer draft. |
 | `unconfirmed` on `messages.send` or `messages.resolve` | Network dropped after request left client -> `kage` automatically reconciles using the stored `idempotencyKey` (`messages.get` / `messages.resolve` replay) before offering manual retry, preventing duplicate tool execution. |
