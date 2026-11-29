@@ -1,256 +1,102 @@
 # Product design
 
-The product and delivery gates are in [README.md](../README.md). This document defines the
-surfaces and flows; [interaction.md](interaction.md) covers behavior and failures, [ui.md](ui.md)
-gives the interface's principles, and [architecture.md](architecture.md) owns process and
-trust boundaries. **Only the local Week 1 client is implemented and accepted.** Everything marked
-planned below needs its own implementation and acceptance evidence.
+Product objects, contact roles, surfaces, and user flows for `kage`, the cross-platform cloud thin client for [FastAgent](https://github.com/fastagent-sh/fastagent) and [FastAgent Cloud](https://github.com/fastagent-sh/fastagent-cloud). [README.md](../README.md) covers product positioning, [interaction.md](interaction.md) defines streaming, interrupt, and failure behavior, [architecture.md](architecture.md) owns transport, state, and security boundaries, and [ui.md](ui.md) governs visual principles and tokens.
 
-## One agent, several ways to use it
+> **Transition status:** This document specifies the v1 cloud thin-client design. The `src/` tree currently retains the legacy Week 1 macOS Electron prototype built on an in-process `openAgent` runtime; cloud contacts, inline `messages.resolve` interrupt cards, Web/mobile targets, composer file/image uploads, and mobile push notifications are specified here and not yet implemented.
 
-An agent is a contact: someone can give it work in kage and come back to the result. The creator
-can use it locally, connect their own online instance, give someone the Agent (their own copy) or
-invite someone to use that instance. These are different outcomes, not four modes of one global switch.
-Slack, Feishu, Telegram and other FastAgent channels are additional entrances to an online agent;
-kage is the full native workbench for long work and follow-up.
+---
 
-The objects are FastAgent's agent model ([fastagent#684](https://github.com/fastagent-sh/fastagent/issues/684)),
-seen as a person using kage:
+## 1. Product Objects
 
-| Object | Owner and meaning |
-|---|---|
-| Agent | The definition: a folder of its own that is also its working directory, with its model, standing instructions (`AGENTS.md`), skills, prompt templates and the contexts it declares (`fastagent.json`). It runs the program kage ships (the system prompt and tools), which kage does not edit. Someone given the Agent gets their own copy, not a live pointer. |
-| Context | A directory the agent **works on** or **knows** (read-only): a project, a folder, a repository. Several agents can share one; it belongs to its project, not to any agent. Its type (local folder, local folder copied to a host, GitHub repository) says how it reaches an instance elsewhere. |
-| Instance | One Agent running in one place, on this Mac or on a host: its conversations, credentials and what it fetched. kage shows an instance as a contact. One owned Agent can have a local and an online instance. |
-| Conversation | A FastAgent session, owned by its instance. Local, online, personal and group conversations do not merge automatically. |
-| Run | One turn of work. Accepted, running, settled and unknown-after-disconnect are different conditions; stopping does not undo completed tool work. |
-| Invitation | Access to an existing online instance, not a copy of the Agent or a right to read everyone else's sessions. It can be revoked. |
+`kage` treats deployed cloud agents as contacts. All durable conversation history, pending approvals, and usage totals live on the remote FastAgent instance—never in a second local transcript database.
 
-There is no second durable transcript in kage. A shared Agent is not shared conversation memory. Shared knowledge, if declared by the agent, must be a deliberate input with its own
-access boundary, not scraped from other people's chats.
+| Object | Owner & Meaning |
+| --- | --- |
+| **Cloud Agent (Contact)** | One remote FastAgent instance (self-hosted `fastagent start`, AWS Bedrock AgentCore runtime, or `fastagent-cloud` deployment) exposed through the `Agent API`. Shown as a single contact row in the sidebar. |
+| **Session (Conversation)** | One durable conversation inside a remote instance (`Session`), with its own `status` (`idle`, `running`, `awaiting_approval`, `input_required`), history (`Entry[]`), settings (`model`, `thinkingLevel`, `instructions`, `tools`, `maxSteps`), `contextUsage`, and cumulative `usage`. |
+| **Turn (Run)** | One user `Message` and the agent's work to settle it (`completed`, `incomplete`, `failed`, or `canceled`). Stopping a turn (`sessions.cancel`) halts further work without undoing completed tool calls. |
+| **Pending Interrupt** | A durable human-in-the-loop pause (`PendingInterrupt`) where a turn parks at `awaiting_approval` (a `requiresApproval` tool call) or `input_required` (`api.requestInput` with a JSON Schema) until resolved via `messages.resolve`. |
+| **Share Access (Visitor Link)** | A host-enforced, revocable visitor credential (such as a `fastagent-cloud` `vis_...` share token) granting isolated access to a shared agent without exposing the owner's API key, provider logins, or other people's sessions. |
+| **Usage** | Cumulative token and cost accounting reported by the remote instance (`Session.usage` per conversation; instance-wide `agent.usage()` for owners only). |
+
+---
+
+## 2. Contact Types: Owner vs. Visitor
+
+An agent contact in `kage` has one of two roles, determined by its credential and gateway boundary:
+
+| Capability | Owner Contact | Visitor Contact |
+| --- | --- | --- |
+| **Connection** | Self-hosted `fastagent start` (native shell or CORS/BFF gateway), AWS Bedrock AgentCore (native shell or BFF), or `fastagent-cloud` owner endpoint | Host-enforced visitor gateway (`fastagent-cloud` or reverse proxy) with a revocable visitor token |
+| **Session visibility** | All sessions on the instance (`sessions.list`), including runs triggered by CLI, webhooks, or schedules | Strictly the visitor's own sessions as filtered by the remote gateway |
+| **Model & effort settings** | Full `sessions.create` / `sessions.update` control across `info().models` and `thinkingLevels` | Subject to host share policy (overrides may be clamped or read-only) |
+| **Session branching (`forkFrom`)** | Allowed | Allowed only when permitted by the host share policy |
+| **Usage visibility** | Per-session `session.usage` and instance-wide `agent.usage()` (`GET /v1/usage`) | Per-session `session.usage` only (instance-wide `/v1/usage` is refused `403 forbidden`) |
+| **Remote provider sign-in (`/v1/auth/*`)** | Available via `connectAuth` (OAuth or API keys stored encrypted on the remote instance) | Hidden and refused (`403 forbidden`) |
+
+---
 
 ## The workbench
 
-The shipped view is a 320px agent roster and a reading column, with the open agent's conversations
-in a list under the conversation header. The renderer currently
-shows local agents only; the layout below is the intended extension, **not a screenshot of shipped
-functionality**.
+The primary surface pairs a quiet contact roster with an opaque, readable conversation column ([ui.md](ui.md) §1). Conversations live one level down under their contact so the roster stays a list of agents rather than a flat chat archive.
 
 ```text
-┌ contacts and my work ─────┬ conversation / result ────────────────────┐
-│ My agents                 │ agent · location · connection              │
-│   local · online           │                                             │
-│ Shared with me            │ task · live work · outcome                  │
-│   online contact           │                                             │
-│   my conversations         │ composer · continue / stop                 │
-└───────────────────────────┴─────────────────────────────────────────────┘
-                         details open only when needed
+┌ Contacts ──────────────────┬ Conversation / Result ─────────────────────┐
+│ My agents (Owner)          │ Contact · Session picker                   │
+│   status / unread / quote  │                                            │
+│                            │ Readable Markdown transcript               │
+│ Shared with me (Visitor)   │  - expandable tool traces                  │
+│   status / unread / quote  │  - inline approval / input interrupt cards │
+│                            │  - live tail status while running          │
+│                            │                                            │
+│ Settings                   │ Composer · Model & effort · steer / cancel │
+└────────────────────────────┴────────────────────────────────────────────┘
+                       optional detail view on demand
 ```
 
-Conversations stay under their agent: the roster lists contacts, and each agent's conversations
-open from its header. The roster distinguishes **mine** from
-**shared with me**, and labels each agent's location; it never offers a global `Local | Cloud`
-switch, which cannot represent an owner using both locations while also talking to a visitor's
-agent. Current selection, drafts and late events remain attached to the originating agent,
-location and conversation. A visitor sees only their own authorized conversations; a channel group
-is neither their private chat nor the owner's private chat.
+- **Contact roster:** Groups **My agents** (owner contacts) separately from **Shared with me** (visitor contacts). Each row shows live urgency only when it matters ([ui.md](ui.md) §9): `needs approval`, `needs input`, `working`, or the latest settled quote plus unread outcome count.
+- **Session switcher:** Lives in the active contact's header so parallel conversations (interactive sessions, forked branches, and background webhook/schedule runs on owner contacts) stay visible without cluttering the top-level roster.
+- **Reading column:** Starts with the agent's description and optional `info().starters` on an empty session, then becomes a clean Markdown record of prompts, answers, collapsed tool work, and turn outcomes. Recovered tool errors remain quiet when folded and read as `failed` when expanded; turn failures and unresolved interrupts stay prominent.
+- **Inline interrupt cards:** When a turn parks on `awaiting_approval` or `input_required`, approval cards (tool summary, safe argument preview, **Approve** / **Deny** with optional reason) or schema-driven input forms render directly at the live tail so the human sees full surrounding context before acting.
+- **Composer:** Holds per-`(contactId, sessionId)` drafts, model and `thinkingLevel` pickers (locked while `session.status !== "idle"`), and controls to send, steer/queue during active work, or cancel a running/parked turn.
+- **Optional detail view:** Opens on demand for the active contact. Owners see loaded metadata (`info()`: program name, models, commands, tools), connection status, and instance/session usage; visitors see public metadata and their own session usage. `kage` does not include an in-app code editor or remote filesystem browser.
 
-The central surface starts with what the agent can do, then becomes a readable record of the task:
-what was asked, what is running, what finished, what failed and what to do next. "What failed" is
-the run's outcome and anything the agent says went wrong, not each tool call: an agent reads its own
-failed calls and carries on, so a failed step it recovered from asks nothing of the person and is not
-called out when its work is folded; it still reads `failed` when opened. A call that never finished
-(stopped, or cut off with its runtime) is not a recovered step, and folded work says it. Tool details stay
-expandable; a long trace must not obscure the result. On reconnect, read runtime-owned state and
-history rather than replaying an accepted send. A lost connection is **unknown execution status**
-until the runtime can answer, not an automatic failure or success.
+---
 
-An optional detail surface serves the question at hand. A local owner can inspect the **actually
-loaded** model, skills, tools, schedules and contexts where FastAgent exposes them, plus relevant
-read-only files and diffs from the agent's directory and its contexts. If a field is unavailable, say so rather than infer runtime
-state from a filename. The same surface on an owned online agent shows its published version,
-connection, schedules and their recorded outcomes. An invited contact does not expose the owner's
-files, secrets or hosting controls. No in-app code editor or general remote filesystem browser.
+## 3. Core Flows
 
-Schedules belong on an owner's online agent even if that agent has never been shared. A schedule
-(`schedules/<name>.md`: a cron, a timezone and a prompt) continues one session, `schedule:<name>`, which
-shows what each run said. Whether a fire completed, failed, was skipped or was interrupted is the host's fire
-history, **only as the host reports it**, never read off the session. FastAgent has no remote route for an
-instance's schedules or their fire history yet; until it has, a remote outcome is unavailable
-([architecture](architecture.md#online-execution-and-schedules)). A local preview must not imply that a
-schedule will fire after the laptop is turned off. Showing an exact next run or a success badge requires an
-authoritative clock/outcome source, not a guessed timer.
+1. **Connect a cloud contact:**
+   - **Owner:** Adds an HTTP endpoint (`url` + bearer key in OS Keychain on desktop/mobile, or through a same-origin BFF / `fastagent-cloud` session on Web) or an AWS Bedrock AgentCore target (`runtimeArn`, `agentCoreSessionId`, optional `qualifier` via native AWS credentials). `kage` verifies connectivity with `agent.info()` before saving.
+   - **Visitor:** Opens a share link or pastes a visitor endpoint + share token. `kage` validates `agent.info()` without requesting `/v1/auth/*` or `/v1/usage` and adds the contact under **Shared with me**.
+2. **Hand off long work and return anywhere:**
+   - The user starts a turn and closes the laptop or switches devices. Execution continues on the remote instance.
+   - Reopening `kage` on desktop, Web, or mobile loads the latest `sessions.entries` tail, attaches `sessions.events` from the last entry cursor (`after: tailEntryId ?? "start"`), hydrates any in-flight `state` snapshot, and resumes live updates.
+3. **Approve or supply structured input:**
+   - A parked turn raises `needs approval` or `needs input` on the contact row and opens an inline card in the transcript.
+   - Submitting **Approve**, **Deny**, or a validated form calls `agent.messages.resolve` with a deterministic `idempotencyKey`, waking hibernated `fastagent-cloud` runners and resuming the turn seamlessly.
+4. **Steer, cancel, or branch:**
+   - While a turn runs, the user can send a steering or queued follow-up (`whenBusy: "steer"` or `"queue"`) or halt work via `sessions.cancel`.
+   - From any settled point in a conversation (where permitted by role/share policy), the user can branch via `sessions.create({ forkFrom })`.
+5. **Configure remote model providers (Owner only):**
+   - From Settings or an empty model picker (**Connect a provider**), an owner drives `connectAuth` (`/v1/auth/login`) for OAuth (system browser `https:` URL or device code) or masked API keys. Credentials are exchanged and stored encrypted on the remote instance, immediately usable across all the owner's `kage` devices.
 
-## Settings: model providers and network (stage 1; network and the first providers version shipped)
+---
 
-The first run must not require a terminal, and someone given an Agent must be able to add their own
-credentials. Settings open in the content area (the App menu's Settings… `⌘,`, or the Settings
-row at the foot of the sidebar, or the model picker's empty-state **Connect a provider**); the sidebar stays visible so running work remains in view. One page, two groups, no
-empty categories: Model providers, then Network.
+## 4. Planned Capabilities (Not Yet Implemented)
 
-**Model providers.** The goal: on a new machine, from installing kage to the first answer
-without opening a terminal. It serves the owner on a new machine and, above all, someone given an
-Agent, who brings their own credentials and need not install developer tools.
+The following capabilities are part of the v1/v1.x cloud-client specification and remain unimplemented while `src/` transitions off the legacy Electron prototype:
 
-*Connect a provider* starts with the provider (Anthropic, OpenAI, GitHub Copilot, …), then asks how
-to connect when there is more than one way: **Subscription** (OAuth: Claude Pro/Max, ChatGPT,
-Copilot and the other flows FastAgent supports, signed in in the system browser) or **API key**
-(verified once when saved, sent only to that provider's own endpoint). A provider with one way goes
-straight into it. The list is FastAgent's `loginOptions()`, grouped by provider id and named as
-pi names each provider; kage adds no names or groupings of its own (`OpenAI` offers both Sign in
-with ChatGPT and an API key). The one exception is a provider pi keeps only for old logins:
-`openai-codex`, ChatGPT through chatgpt.com, which pi replaced with Sign in with ChatGPT on `openai`.
-kage does not offer it to connect, lists none of its models, and nothing runs on it: a send on it, from
-an agent default or a conversation's own record, is refused and opens the picker until another model is
-chosen. A login for it already in kage's file is left there, unused. Common providers come first
-and the list can be filtered, since pi offers about forty.
+- **Cloud transport & multi-platform shells:** Replacing the legacy local `openAgent` Electron bridge with `@fastagent-sh/client` (`connectAgent`, `connectAuth`), inline `messages.resolve` interrupt UI, Web SPA (via `fastagent-cloud` or a same-origin BFF/gateway), and mobile native shells.
+- **Composer file & image attachments:** Attaching images in the composer as `ImagePart` payloads on `messages.send` / `messages.stream` and rendering persisted `ImageRef` entries via `sessions.attachment(sessionId, ref)`.
+- **Mobile push notifications:** Delivering OS push alerts when a subscribed session enters `awaiting_approval` or `input_required` (and optionally when a long background run settles), deep-linking straight to the parked interrupt card.
 
-A *Connected* list shows each provider with every source that authenticates it, Reconnect and
-Disconnect. A provider-supplied environment variable (such as `ANTHROPIC_API_KEY`) is shown as a
-source too, and cannot be removed from kage.
+---
 
-**kage's own credential file (shipped).** Connections are written to one file that only kage reads:
-`auth.json` in the app's data directory, beside `agents.json` and `settings.json` (Electron's
-`userData`: `~/Library/Application Support/kage/` on macOS, `%APPDATA%\kage\` on Windows,
-`~/.config/kage/` on Linux). kage does not read the `fastagent` CLI's or pi's stores, and
-`FASTAGENT_AUTH_PATH` no longer points it elsewhere. Sharing a file, or copying a login between
-files, puts one OAuth grant in two places: some providers (Anthropic, OpenAI's ChatGPT sign-in) rotate the
-refresh token on every refresh, so one copy's refresh silently invalidates the other. So a login made in a terminal is made again in
-kage, as its own grant, and nothing kage connects, replaces or disconnects reaches the CLI. The
-file holds one credential per provider: an API key replaces a subscription login for the same
-provider, and the reverse, and kage says so before it happens.
+## 5. Explicit Non-Goals
 
-Known limitation: the file is plain JSON with mode `0600`, as FastAgent writes it. Desktop apps
-usually keep secrets in the OS keychain (VS Code, GitHub Desktop, Docker Desktop, Zed). FastAgent's
-`credentialFile` reads and writes a file; since 0.26 a host may pass a `CredentialStore` of its own, so a
-keychain-backed store is possible and not built ([fastagent#652](https://github.com/fastagent-sh/fastagent/issues/652)).
+In line with the orthogonal four-product matrix ([AGENTS.md](../AGENTS.md)):
 
-**Custom endpoints (after the first version).** Ollama, LM Studio or a gateway, as a provider in an
-program's `fastagent.config.ts` (`providers`, built with pi-ai's `createProvider`): name, API type, base URL,
-optional key and the model ids. Ollama and LM Studio are prefills, not separate integrations. A relay in front of Anthropic or OpenAI is a custom endpoint
-under its own provider id: kage never redirects a built-in provider's `baseUrl`, so a subscription
-token or official key cannot be sent to a third party by a setting left behind from another
-credential. Providers are code in a program, and an agent's `fastagent.json` has no `providers`, so where
-kage would write endpoint definitions it adds is open: a
-config is code, and part of the Agent a copy carries.
-
-**Network (shipped).** *Automatic* is the default and needs no setup: model and sign-in requests
-follow the system proxy per request, including its bypass list and PAC rules, and pick up a VPN
-client being switched on or off; a TUN-mode VPN needs nothing at all. *Manual* takes a type (HTTP,
-HTTPS or SOCKS5), a server and a port; *Off* connects directly. The page shows the route currently in effect
-and its source, and checks it: connected with its latency, or unreachable with the original error.
-Proxy variables present when kage was launched from a terminal are an explicit route: *Automatic*
-then uses them and stops following the system until relaunch, and the page says so. When a proxy is
-in effect, the agent's own commands (`git`, `npm`, `curl`) receive one proxy in the standard
-variables, as a terminal user would export it; per-host PAC rules and the system bypass list do not
-reach them.
-
-Reasoning effort is not a setting: it sits with the model in the composer's picker and applies to that
-conversation, a new one before its first message included (a default per agent needs FastAgent to accept one). Per-agent material (tool secrets, inherited machine skills) belongs to the agent
-detail view above. Appearance follows the system; shortcuts, notifications, a global default model
-and accounts are not settings until a shipped feature needs them.
-
-## Paths through the product
-
-**Create an agent (shipped).**
-In kage an agent is created; there is no opening an arbitrary directory as an agent, and nothing is
-scaffolded inside a project. An Agent made elsewhere (a clone, a copy someone gave) comes in through
-stage 2's import, which is the only other way in; until then, creating is. *Create agent* asks for a name and the contexts, the way Codex creates a
-project and attaches folders:
-
-```text
-┌ Create agent ──────────────────────────────────┐
-│ [icon] Agent name                              │
-│ Contexts                                       │
-│ ┌────────────────────────────────────────────┐ │
-│ │  app        ~/code/app                  ✕  │ │
-│ │  handbook   ~/docs/handbook             ✕  │ │
-│ └────────────────────────────────────────────┘ │
-│                          Cancel  [Create agent] │
-└────────────────────────────────────────────────┘
-```
-
-Each context is a row: its name, where it is, and remove. An agent with no context is valid; it works only in its own directory.
-kage creates the agent's directory in `~/Agents/` (the folder is made with the first agent) and writes `fastagent.json` (its name, the contexts as `content`, and the paths of its instructions, skills and prompts), `AGENTS.md`, empty `skills/` and `prompts/`, `.gitignore` (excluding `.state/`) and a git repository; FastAgent has no public call that creates an instance folder. The directory's name is the agent's
-name made one safe path segment (letters, digits, `-` and `_`, the spelling FastAgent requires of a
-name), with `-2`, `-3` added when it is taken; the name shown in kage is the name as typed, kept apart.
-Renaming an agent changes the name shown, never its directory. The folder is visible, like
-`~/IdeaProjects`, because a person edits the instructions and skills, keeps it in git and gives it to someone; not under
-`~/Library`, which hides it, nor `~/Documents`, which iCloud syncs along with the agent's `.state/`. The new agent has no default model, so its first
-conversation asks for one. Its header then says what it works on (`works on app · handbook`)
-rather than where its directory is. Removing an agent moves its directory, conversations included, to the
-Trash after asking, because kage created that directory; its contexts are never touched.
-
-**Daily local use (current foundation).** Connect a model provider in kage (into its own
-credential file), create an agent with the folders it works on, choose a model, start work,
-switch away, return to the real outcome, continue. Stage 1 strengthens the return-to-work flow,
-visibility of the loaded Agent and relevant local change review, using real tasks before adding
-compacting, forking or a complete file tree. The current client already covers the basic chat, history,
-steering, stop, drafts and background navigation.
-
-**Give someone the Agent (planned stage 2).** They get their own copy of the Agent; review exactly
-what travels. Its harness travels; its contexts travel as their types allow: a GitHub repository by
-reference (they need their own access), a local folder only if the owner chooses to include a copy of
-it. No credentials, runtime state (`.state/`) or machine-specific paths. The recipient
-has their own instance, connects their own provider and services, and has independent conversations
-and schedule sessions. A successful export without an independent run on another machine is not acceptance.
-
-**Use my own online agent (planned stage 3).** Connect an already running, protected endpoint; the
-same owner can choose local for testing and online for ongoing work. Online history is separate.
-With kage and the laptop closed, schedules must be observed firing through the remote runtime
-and a real clock. Stage 3 tests this on a self-hosted instance; stage 4 makes deploying it easy on
-kage cloud. Running the Agent elsewhere does not move a local conversation or OAuth subscription login.
-
-**Invite to an online instance (planned stage 3).** An invitation adds a contact, not a copy of the Agent. A
-visitor can start and return to their own conversations while the owner's desktop is closed. The
-owner can revoke the invitation. First scope is access by possession of an individual, revocable
-invitation; a promise to restrict it to a named person would need identity verification. The
-endpoint must not expose the instance-wide `sessions.list()` to visitors.
-
-**Host on kage cloud (planned stage 4).** Show the Agent snapshot, how each context reaches the host
-(copied or cloned, or refused when it is a local folder not marked to copy), excluded files and
-server-side credential requirements before publish. After publishing, return to the agent's
-online conversation and schedules, with a clear live version and an update/stop path. Schedules
-must actually fire with the laptop off; a sleeping VM without an external clock cannot keep that
-promise. Add a channel used by real users without making a channel or invitation mandatory for
-private scheduled work. Channel conversations keep their own identity and reply path; a private
-message in kage does not automatically post back to the group.
-
-**Group use (later).** Existing Slack/Feishu/Telegram groups already provide group conversation.
-A kage-native group would need multiple human authors and shared-message semantics that the
-current Agent API entries do not provide. Build that contract only if external groups and
-direct invitations fail a real need; do not silently treat one person's session as a group.
-
-## Failure and safety rules
-
-- Invalid local Agents, unreadable state, provider refusals and deployment failures keep the
-  original diagnostic and an action the person can take. Never turn a failed list into an empty one.
-- A remote timeout or disconnected stream never replays an accepted run or scheduled fire. On recovery,
-  read state and history and report any outcome the runtime cannot prove as unknown.
-- Hosting must not copy local credentials or conversations. The remote service has no built-in
-  authentication in newer FastAgent; protect both control and invoke, isolate visitors' session
-  access, and make invitations revocable before sharing an endpoint.
-- On Fly or Railway, a schedule's clock requires a resident machine, or a verified external clock calling
-  `POST /invoke` in place of the schedule; AgentCore wakes the container for it through EventBridge. Failed, skipped and
-  interrupted fires are not successes; stop does not roll back tool effects.
-- FastAgent does not yet sandbox the entire general agent process or guarantee exactly-once work.
-  Do not promise arbitrary high-privilege tools are safe for untrusted visitors. No enterprise
-  roles, administration suite, approval prompt system or compliance audit UI is planned.
-
-## How we know it worked
-
-A stage is accepted on evidence from real use, not on shipped screens or mocked tests. Measure:
-
-- the time from creating an agent to using it daily;
-- the time to the first schedule that succeeds while the owner's laptop is off;
-- the time to the first person other than the owner successfully using a shared agent;
-- whether owners and recipients come back to complete work.
-
-Uptime alone does not prove an agent helped anyone, and there is no fixed install threshold yet. Do not
-claim an online or shared flow has shipped based on local mock tests.
-
-## Deliberately deferred
-
-A built-in editor, general Git client, remote files, social discovery directory, native group chat,
-web/mobile workbench and centralized transcript service are not prerequisites for local work,
-giving someone an Agent, protected online contacts or optional hosting.
+- No embedded local `openAgent` runtime, local `~/Agents/` project scaffolding, or IDE/`ACP` stdio wrappers.
+- No second client-side transcript database or offline transcript sync engine.
+- No third-party SaaS OAuth catalog or team credential vault (owned by `duang`).
+- No built-in code editor, Git client, general remote file manager, or native multi-human group chat (external channels such as Slack, Feishu, and Telegram already serve group threads).
